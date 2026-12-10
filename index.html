@@ -752,6 +752,7 @@ function pageSettings(){
      <div class="setrow"><div><div>Sex</div><div class="s">For the metabolism formula</div></div>
        <div class="seg" style="width:150px;flex:none"><button class="${s.sex==='m'?'on':''}" data-act="sex" data-k="m">Male</button><button class="${s.sex==='f'?'on':''}" data-act="sex" data-k="f">Female</button></div></div></div>
    <div class="s dim" style="margin:10px 4px 0;line-height:1.5">${pf()!==1?`Calorie estimates are personalised: ${pf()>1?'+':'−'}${Math.abs(Math.round((pf()-1)*100))}% against the standard tables.`:'Height, birth year and sex are optional. With all three plus your body weight, calorie estimates are adjusted to your own resting metabolism.'}</div>
+   ${ghSectionHTML()}
    <div class="label">Data</div>
    <div class="stack">
      <button class="btn pri" data-act="expJSON">Export backup</button>
@@ -766,7 +767,7 @@ function pageSettings(){
    </div>
    <div class="s dim" style="margin:12px 4px 0;line-height:1.5">Sample data replaces everything with three routines, twelve weeks of sessions, weigh-ins and measurements.</div>
    <div class="label">About</div>
-   <div class="soft s" style="margin:0">Ghost 1.1 · data stays on this device</div>`};
+   <div class="soft s" style="margin:0">Ghost 1.2 · data stays on this device</div>`};
 }
 
 /* ================= SHEETS ================= */
@@ -818,7 +819,7 @@ function renderSheet(noanim){
 const A={
   tab(d){if(ui.tab===d.k&&!ui.stack.length)return;ui.tab=d.k;ui.stack=[];render()},
   seg(d){ui.seg=d.k;render()},
-  back(){const r=curRoutine();if(r&&!r.name.trim())r.name='Routine '+(db.routines.indexOf(r)+1);save();ui.stack.pop();ui.nav='pop';render()},
+  back(){if(ui.stack[ui.stack.length-1]?.page==='routine')setTimeout(()=>watchSync({quiet:true}),300);const r=curRoutine();if(r&&!r.name.trim())r.name='Routine '+(db.routines.indexOf(r)+1);save();ui.stack.pop();ui.nav='pop';render()},
   closeSheet(){const s=ui.sheet;if(s&&(s.type==='ex'||s.type==='howto')&&s.ret){ui.sheet=s.ret;renderSheet(true)}else closeSheet()},
   confirmOk(){const f=ui.sheet.fn;closeSheet();f()},
   // dashboard
@@ -1120,7 +1121,7 @@ function finishNow(){
   const w=activeW();if(!w)return;
   for(const e of w.exercises){for(const s of e.sets)if(s.sw){s.durationSec=liveDur(s);s.sw=null}e.sets=e.sets.filter(s=>s.done);delete e.showNote}
   w.exercises=w.exercises.filter(e=>e.sets.length);w.endedAt=Date.now();
-  db.rest=null;ui.f=null;ui.woOpen=false;ui.sum=w.id;ui.sumNew=true;Store.flush();releaseWake();ui.lastKey='';render();renderWO();
+  db.rest=null;ui.f=null;ui.woOpen=false;ui.sum=w.id;ui.sumNew=true;Store.flush();releaseWake();ui.lastKey='';render();renderWO();setTimeout(()=>watchSync({quiet:true}),500);
 }
 function nextField(){
   const w=curW(),all=[];
@@ -1525,7 +1526,7 @@ function importText(t){
   const d=o&&o.data?o.data:o;
   if(!d||!Array.isArray(d.exercises)||!Array.isArray(d.workouts))return toast('That file is not a Ghost backup');
   confirmSheet('Restore backup',`This replaces everything on this device with the backup: ${d.workouts.length} sessions, ${(d.routines||[]).length} routines, ${(d.bodyweights||[]).length} weigh-ins.`,'Restore',()=>{
-    db=migrate(d);db.rest=null;ui.woOpen=false;ui.f=null;ui.sum=null;ui.editId=null;ui.stack=[];Store.flush();ui.lastKey='';render();renderWO();toast('Backup restored')},false);
+    const keep=db.settings.gh;db=migrate(d);if(keep&&keep.token)db.settings.gh={...(db.settings.gh||{}),token:keep.token,gistId:keep.gistId};db.rest=null;ui.woOpen=false;ui.f=null;ui.sum=null;ui.editId=null;ui.stack=[];Store.flush();ui.lastKey='';render();renderWO();toast('Backup restored')},false);
 }
 Object.assign(A,{
   dper(d){ui.dper=+d.k;ANIM=true;render();if(ui.sheet&&ui.sheet.type==='exd'){ANIM=true;renderSheet(true);ANIM=false}},
@@ -1540,7 +1541,7 @@ Object.assign(A,{
     else if(c.kind==='cardio'){ui.tab='history';ui.hseg='pr';ui.prG='Cardio';render()}
     else{ui.sheet={type:'exd',exId:c.exId};ANIM=true;renderSheet();ANIM=false}},
   exdOpen(d){ui.sheet={type:'exd',exId:d.id};ANIM=true;renderSheet();ANIM=false},
-  expJSON(){db.settings.lastBackup=Date.now();Store.flush();download(`ghost-backup-${stamp()}.json`,JSON.stringify({app:'ghost',v:1,exportedAt:new Date().toISOString(),data:db}),'application/json');render()},
+  expJSON(){db.settings.lastBackup=Date.now();Store.flush();const d=JSON.parse(JSON.stringify(db));if(d.settings.gh)delete d.settings.gh.token;download(`ghost-backup-${stamp()}.json`,JSON.stringify({app:'ghost',v:1,exportedAt:new Date().toISOString(),data:d}),'application/json');render()},
   expCSV(){if(!finished().length)return toast('No sessions to export');download(`ghost-sets-${stamp()}.csv`,csvText(),'text/csv')},
 });
 document.addEventListener('change',e=>{if(e.target.id!=='impFile')return;const f=e.target.files&&e.target.files[0];if(!f)return;
@@ -2094,6 +2095,113 @@ function howtoHTML(x){
   return `<div class="skcard">${animSVG(x)}</div><ol class="cues">${d.cues.map(c=>`<li>${esc(c)}</li>`).join('')}</ol>`;
 }
 
+/* ================= WATCH SYNC (Amazfit via a private GitHub gist) =================
+   Ghost writes ghost-plan.json (routines + last weights); the watch app's phone service
+   appends finished workouts to ghost-log.json; Ghost imports them into history. */
+const GH_DESC='Ghost sync',GH_PLAN='ghost-plan.json',GH_LOG='ghost-log.json';
+const ghS=()=>db.settings.gh||(db.settings.gh={});
+let ghBusy=false,ghLastAuto=0;
+async function ghApi(path,method,body,token){
+  const t=(token||ghS().token||'').trim();if(!t)throw new Error('NO_TOKEN');
+  const r=await fetch('https://api.github.com'+path,{method:method||'GET',headers:{Authorization:'Bearer '+t,Accept:'application/vnd.github+json',...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});
+  if(!r.ok)throw new Error('HTTP_'+r.status);
+  return r.status===204?null:r.json();
+}
+function lastSets(exId){
+  const w=db.workouts.filter(w=>w.endedAt&&!w.isDeload&&w.exercises.some(e=>e.exerciseId===exId&&e.sets.some(s=>s.done))).sort((a,b)=>b.startedAt-a.startedAt)[0];
+  if(!w)return [];
+  const e=w.exercises.find(e=>e.exerciseId===exId),x=exById(exId);
+  return e.sets.filter(s=>s.done&&s.type!=='warmup').map(s=>x?.kind==='cardio'?[Math.round((s.durationSec||0)/60),r1((s.distanceM||0)/1000)]:[r2(s.weightKg||0),s.reps||0]);
+}
+function buildPlan(){
+  const s=db.settings;
+  const lastAt={};for(const w of db.workouts)if(w.endedAt&&!w.watchSkip)for(const e of w.exercises)if(e.sets.some(q=>q.done))lastAt[e.exerciseId]=Math.max(lastAt[e.exerciseId]||0,w.startedAt);
+  const recent=Object.keys(lastAt).filter(id=>exById(id)&&!exById(id).archived).sort((a,b)=>lastAt[b]-lastAt[a]).slice(0,8);
+  const lib=db.exercises.filter(x=>!x.archived).sort((a,b)=>GROUPS.indexOf(a.group)-GROUPS.indexOf(b.group)||a.name.localeCompare(b.name)).map(x=>{const l=lastAt[x.id]?lastSets(x.id):[];
+    return {id:x.id,name:x.name,group:x.group,kind:x.kind,bw:x.bw||undefined,inc:x.increment||undefined,rest:x.restSec||undefined,last:l.length?l:undefined}});
+  return {v:1,unit:s.unit,inc:s.increment,rest:s.restSec,groups:GROUPS,recent,exercises:lib,
+    routines:db.routines.filter(r=>r.items.length).map(r=>({id:r.id,name:r.name||'Workout',ex:r.items.filter(i=>exById(i.exerciseId)).map(i=>{const x=exById(i.exerciseId);
+      return {id:x.id,name:x.name,kind:x.kind,bw:x.bw||undefined,sets:i.plannedSets,repMin:i.repMin,repMax:i.repMax,inc:x.increment||undefined,rest:x.restSec||undefined,last:lastSets(x.id)}})}))};
+}
+const ghHash=s=>{let h=0;for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))|0;return h};
+async function ghFind(token){
+  for(let p=1;p<=5;p++){const l=await ghApi(`/gists?per_page=100&page=${p}`,'GET',null,token);if(!l||!l.length)break;const g=l.find(x=>x.description===GH_DESC);if(g)return g.id}
+  const g=await ghApi('/gists','POST',{description:GH_DESC,public:false,files:{[GH_PLAN]:{content:JSON.stringify(buildPlan())},[GH_LOG]:{content:JSON.stringify({v:1,workouts:[]})}}},token);
+  return g.id;
+}
+async function ghText(f){
+  if(!f)return null;if(!f.truncated)return f.content;
+  const r=await fetch(f.raw_url);return r.ok?r.text():null;
+}
+function importWatchWorkout(w){
+  const g=ghS();if((g.seen||[]).includes(w.wid)||db.workouts.some(x=>x.watchId===w.wid))return false;
+  const wo=M.workout({startedAt:w.startedAt,endedAt:Math.max(w.endedAt||w.startedAt,w.startedAt+60000),name:w.name||'Watch workout',routineId:db.routines.some(r=>r.id===w.routineId)?w.routineId:null,watchId:w.wid});
+  for(const e of w.ex||[]){
+    let x=exById(e.id);if(!x){x=db.exercises.find(q=>q.name.toLowerCase()===String(e.name||'').toLowerCase())}
+    if(!x)continue;
+    const we=M.workoutExercise(x.id,{sets:e.sets.map(s=>x.kind==='cardio'
+      ?M.set({durationSec:Math.round((s.min||0)*60),distanceM:Math.round((s.km||0)*1000),done:true,doneAt:s.at||w.endedAt})
+      :M.set({weightKg:s.w==null?null:r2(s.w),reps:s.r,done:true,doneAt:s.at||w.endedAt}))});
+    const it=db.routines.find(r=>r.id===w.routineId)?.items.find(i=>i.exerciseId===x.id);
+    if(it){we.repMin=it.repMin;we.repMax=it.repMax}
+    if(we.sets.length)wo.exercises.push(we);
+  }
+  if(!wo.exercises.length)return false;
+  for(const e of wo.exercises){if(isCardio(e))continue;let best=bestBefore(e.exerciseId,wo);for(const s of e.sets){const v=e1rm(s);if(best>0&&v>best)s.pr=true;best=Math.max(best,v)}}
+  db.workouts.push(wo);
+  g.seen=[...(g.seen||[]),w.wid].slice(-300);
+  return true;
+}
+async function watchSync(opts={}){
+  const g=ghS();if(!g.token||ghBusy)return;
+  if(opts.auto&&Date.now()-ghLastAuto<45000)return;
+  ghLastAuto=Date.now();ghBusy=true;g.err=null;if(!opts.quiet)renderGh();
+  try{
+    if(!g.gistId)g.gistId=await ghFind();
+    let gist;
+    try{gist=await ghApi('/gists/'+g.gistId)}catch(e){if(e.message!=='HTTP_404')throw e;g.gistId=await ghFind();gist=await ghApi('/gists/'+g.gistId)}
+    let n=0;
+    const log=JSON.parse((await ghText(gist.files&&gist.files[GH_LOG]))||'{"workouts":[]}');
+    for(const w of (log.workouts||[]).sort((a,b)=>a.startedAt-b.startedAt))if(importWatchWorkout(w))n++;
+    const plan=JSON.stringify(buildPlan()),h=ghHash(plan);
+    if(h!==g.planHash||!(gist.files&&gist.files[GH_PLAN])){await ghApi('/gists/'+g.gistId,'PATCH',{files:{[GH_PLAN]:{content:plan}}});g.planHash=h}
+    g.lastSync=Date.now();save();
+    if(n){toast(`Imported ${n} workout${n===1?'':'s'} from your watch`);ui.lastKey='';render()}
+    else if(!opts.quiet)toast('Watch sync up to date');
+  }catch(e){g.err=ghErr(e);save();if(!opts.quiet)toast(g.err)}
+  finally{ghBusy=false;renderGh()}
+}
+function ghErr(e){const m=String(e&&e.message||e);
+  if(m==='NO_TOKEN')return 'Add a GitHub token first';
+  if(/HTTP_401/.test(m))return 'GitHub token not accepted';
+  if(/HTTP_403|HTTP_404/.test(m))return 'Token needs the "gist" permission';
+  if(/Failed to fetch|NetworkError|Load failed/i.test(m))return 'No connection; will retry';
+  return 'Sync failed ('+m+')'}
+function renderGh(){if(ui.tab==='settings'&&!ui.stack.length&&!ui.sheet){const c=$('.content'),st=c&&c.scrollTop;ui.lastKey='settings'+ui.seg;render();const c2=$('.content');if(c2)c2.scrollTop=st}}
+function ghSectionHTML(){
+  const g=ghS(),on=!!g.token;
+  const line=ghBusy?'Syncing...':g.err?g.err:g.lastSync?'Last sync '+dfmt(g.lastSync,{day:'numeric',month:'short'})+' '+tfmt(g.lastSync):on?'Not synced yet':'Log workouts on your Amazfit and they land here.';
+  return `<div class="label">Watch sync</div>
+   <div class="soft">${on?`<div class="setrow" style="border:0;padding:2px 0"><div class="grow"><div>Amazfit watch</div><div class="s" style="${g.err?'color:var(--acct)':''}">${esc(line)}</div></div>
+       <button class="pillbtn press" data-act="ghSync" ${ghBusy?'disabled':''}>Sync now</button></div>`
+     :`<div class="s" style="margin:0 0 10px;line-height:1.5">${esc(line)} Paste a GitHub token with the <b style="font-weight:500;color:var(--text)">gist</b> permission. Use the same token in the Ghost watch app's settings in the Zepp app.</div>
+       <div class="rowc" style="gap:8px"><input class="inp" id="ghTok" type="password" placeholder="github_pat_… or ghp_…" autocomplete="off" style="flex:1;min-width:0"><button class="pillbtn press" style="height:48px;flex:none" data-act="ghConnect">Connect</button></div>`}
+   </div>
+   ${on?`<button class="addset" data-act="ghOff" style="color:var(--text3)">Disconnect watch sync</button>`:''}`;
+}
+Object.assign(A,{
+  async ghConnect(){
+    const t=($('#ghTok')?.value||'').trim();if(t.length<20)return toast('Paste the full token');
+    toast('Connecting...');
+    try{await ghApi('/user','GET',null,t);const id=await ghFind(t);const g=ghS();g.token=t;g.gistId=id;g.planHash=null;g.err=null;save();toast('Watch sync connected');watchSync({quiet:true})}
+    catch(e){toast(ghErr(e))}
+    renderGh();
+  },
+  ghSync(){watchSync({})},
+  ghOff(){confirmSheet('Disconnect watch sync','Ghost stops syncing with your watch and forgets the token. Workouts already imported stay.','Disconnect',()=>{const g=ghS();delete g.token;delete g.gistId;g.planHash=null;g.err=null;save();renderGh()})},
+});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)watchSync({auto:true,quiet:true})});
+
 /* ================= BOOT ================= */
 (async()=>{
   await Store.open();
@@ -2101,6 +2209,7 @@ function howtoHTML(x){
   if(d)db=migrate(d);
   try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
   render();renderWO();
+  setTimeout(()=>watchSync({auto:true,quiet:true}),1500);
   try{if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{})}catch(e){}
 })();
 </script>
